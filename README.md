@@ -3,6 +3,8 @@
 A folder as a neon city at night, in 3D. Each file is a tower, as tall as
 the file is big, in the colour of its kind. Each folder is a glowing gate.
 Step through a gate and you fly down a tunnel of light into that folder.
+The towers near you show what is in their files on their fronts: a
+picture shows itself, a text file its first lines.
 
 ![A folder as a city](img/city.png)
 
@@ -19,7 +21,7 @@ elsewhere. When the camera has stopped, neon sleeps until the next key.
 
 | Key | Does |
 |---|---|
-| Up, Down | Pick the next or the last item |
+| Up, Down | Pick the next or the one before; past either end it goes round |
 | Right, Enter | Fly into a folder, or open a file in pointer |
 | Left, Backspace | Fly up to the parent folder |
 | o | Overview of the whole city, and back |

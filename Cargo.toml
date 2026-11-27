@@ -1,6 +1,6 @@
 [package]
 name = "neon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A folder as a neon city at night: pointer's 3D mode"
 license = "Unlicense"
@@ -9,6 +9,8 @@ authors = ["Geir Isene <g@isene.com>"]
 
 [dependencies]
 funkey = { version = "0.9", path = "../funkey", package = "fe2o3-funkey" }
+# Pictures shown on their towers.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 [profile.release]
 opt-level = 3

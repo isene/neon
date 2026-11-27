@@ -4,7 +4,9 @@
 //! colour of its kind. Every folder is a gate with a vortex in it. The
 //! city winds out from a beacon in a spiral, in pointer's order: folders
 //! first, then files by name. Right dives through a gate into the folder
-//! behind it; Left climbs back out.
+//! behind it; Left climbs back out. A tower near the camera shows
+//! what is in its file on its front: the picture itself, or the first
+//! lines of the text.
 //!
 //!     neon [folder]
 //!
@@ -15,8 +17,10 @@
 use funkey::noise::{fbm, hash, smooth};
 use funkey::*;
 use std::f32::consts::{PI, TAU};
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// The picture in pixels, and how much the text is scaled up. The
 /// `film` feature renders frames for a video at 1920x1080.
@@ -52,6 +56,11 @@ const TUNNEL: f32 = 0.6;
 const RISE: f32 = 0.9;
 /// Where a gate's vortex sits, above the ground.
 const GATE_Y: f32 = 4.0;
+/// How many towers show their file at once, and how far from the pick.
+const SHOWS: usize = 16;
+const REACH: f32 = 60.0;
+/// A picture bigger than this is left dark.
+const BIG: u64 = 60 << 20;
 
 // ─────────────────────────────── entries ───────────────────────────────
 
@@ -170,13 +179,15 @@ fn tri_facing(m: &mut Model, a: Vert, b: Vert, c: Vert, mat: Mat, want: V3) {
 }
 
 /// A file: a glass tower three metres wide with lit windows, its roof in
-/// the colour of its kind. Each side catches a different share of the
-/// light, so the shape reads.
-fn tower(at: V3, h: f32, tex: usize, roof: usize, seed: f32) -> Model {
+/// the colour of its kind, its front to the street. Each side catches a
+/// different share of the light, so the shape reads.
+fn tower(at: V3, out: V3, tan: V3, h: f32, tex: usize, roof: usize, seed: f32) -> Model {
     let s = 1.5;
-    let cs = [V3::new(at.x - s, 0.0, at.z - s), V3::new(at.x + s, 0.0, at.z - s), V3::new(at.x + s, 0.0, at.z + s), V3::new(at.x - s, 0.0, at.z + s)];
+    let c = |a: f32, b: f32| at.add(out.mul(a * s)).add(tan.mul(b * s));
+    let cs = [c(-1.0, -1.0), c(1.0, -1.0), c(1.0, 1.0), c(-1.0, 1.0)];
     let top = |p: V3| V3::new(p.x, h, p.z);
-    let shade = [1.0, 0.78, 0.6, 0.86];
+    // The side toward the camera, the front, the far side, the back.
+    let shade = [0.78, 1.0, 0.6, 0.86];
     let (v0, v1) = (seed, seed - h / 8.0);
     let mut m = Model::new();
     for i in 0..4 {
@@ -541,14 +552,150 @@ fn wash(f: &mut Frame, col: Rgb, k: f32) {
     for p in &mut f.px { *p = mix(*p, col, k); }
 }
 
+// ─────────────────────────── what a file shows ─────────────────────────
+
+/// A tower's screen: the texture, how tall it is for its width, and how
+/// far down the texture it reaches.
+struct Pic { tex: Texture, tall: f32, v1: f32 }
+
+struct Ask { city: u32, idx: usize, path: PathBuf, kind: Kind, room: f32 }
+struct Got { city: u32, idx: usize, pic: Option<Pic> }
+
+/// A thread that reads files for their towers, one at a time. It starts
+/// when the first tower asks and ends with neon.
+struct Loader { ask: Sender<Ask>, got: Receiver<Got> }
+
+impl Loader {
+    fn start() -> Loader {
+        let (ask, asks) = channel::<Ask>();
+        let (tell, got) = channel::<Got>();
+        std::thread::spawn(move || {
+            for a in asks {
+                let pic = preview(&a.path, a.kind, a.room);
+                if tell.send(Got { city: a.city, idx: a.idx, pic }).is_err() { break; }
+            }
+        });
+        Loader { ask, got }
+    }
+}
+
+/// Whether a file may have something to show. A folder, an empty file,
+/// a sound or an archive never has.
+fn shows(e: &Entry) -> bool { e.size > 0 && !matches!(e.kind, Kind::Dir | Kind::Media | Kind::Archive) }
+
+/// How tall a tower's screen may be for its width: up to its roof, and
+/// at most twice as tall as wide.
+fn room(h: f32) -> f32 { ((h - 0.65) / SCREEN).clamp(0.12, 2.0) }
+
+/// A screen is this wide: the tower's front, less a rim.
+const SCREEN: f32 = 2.8;
+
+/// What a file shows: a picture shows itself, a text file its first
+/// lines. Only plain files are opened, so a pipe never blocks the reader.
+fn preview(path: &Path, kind: Kind, room: f32) -> Option<Pic> {
+    let m = std::fs::metadata(path).ok()?;
+    if !m.is_file() { return None; }
+    if kind == Kind::Image { return if m.len() <= BIG { picture(path) } else { None }; }
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    Some(Pic { tex: text_tex(text_of(&head)?, kind.color(), room / 2.0), tall: room, v1: room / 2.0 })
+}
+
+/// The start of a file as text, or nothing when it has a zero byte or
+/// is not UTF-8. A letter cut in two at the end is dropped.
+fn text_of(b: &[u8]) -> Option<&str> {
+    if b.contains(&0) { return None; }
+    let s = match std::str::from_utf8(b) {
+        Ok(s) => s,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&b[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
+    (!s.trim().is_empty()).then_some(s)
+}
+
+/// Lines of text glowing in the colour of their kind on a dark screen,
+/// with a rim round the share `fill` of the texture that is shown.
+fn text_tex(s: &str, col: Rgb, fill: f32) -> Texture {
+    const TW: usize = 256;
+    const TH: usize = 512;
+    const K: usize = 2;
+    let (bg, fg, rim) = (mix(0x03050c, col, 0.14), mix(col, WHITE, 0.6), mix(col, WHITE, 0.3));
+    let shown = ((TH as f32 * fill) as usize).clamp(24, TH);
+    let (adv, line, m) = (6 * K, 9 * K, 5 * K);
+    let mut px = vec![bg; TW * TH];
+    for (row, text) in s.lines().take((shown - 2 * m) / line).enumerate() {
+        for (c, ch) in text.replace('\t', "    ").chars().take((TW - 2 * m) / adv).enumerate() {
+            let Some(g) = funkey::font::glyph7(ch) else { continue };
+            for (gy, bits) in g.iter().enumerate() {
+                for gx in 0..5 {
+                    if bits & (16 >> gx) == 0 { continue; }
+                    for k in 0..K * K {
+                        px[(m + row * line + gy * K + k / K) * TW + m + c * adv + gx * K + k % K] = fg;
+                    }
+                }
+            }
+        }
+    }
+    Texture::from_fn(TW as u32, TH as u32, |x, y| {
+        let (x, y) = (x as usize, y as usize);
+        if y < shown && (x < 3 || x >= TW - 3 || y < 3 || y >= shown - 3) { rim } else { px[y * TW + x] }
+    })
+}
+
+/// A picture, the right way up, squeezed into a texture; its own shape
+/// comes back as how tall it is for its width. Clear parts are holes.
+fn picture(path: &Path) -> Option<Pic> {
+    use image::ImageDecoder;
+    let mut dec = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = dec.dimensions();
+    if w == 0 || h == 0 || w as u64 * h as u64 > 100_000_000 { return None; }
+    let turn = dec.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(dec).ok()?;
+    if let Some(t) = turn { img.apply_orientation(t); }
+    let tall = img.height() as f32 / img.width() as f32;
+    let small = img.thumbnail_exact(256, 256).to_rgba8();
+    let tex = Texture::from_fn(256, 256, |x, y| {
+        let [r, g, b, a] = small.get_pixel(x, y).0;
+        if a < 100 { CUTOUT } else { rgb(r, g, b) }
+    });
+    Some(Pic { tex, tall: tall.clamp(0.2, 4.0), v1: 1.0 })
+}
+
+/// The screen on a tower's front, as wide as the front allows and no
+/// taller than the tower, lit enough to glow. On a tall tower it hangs
+/// where the camera looks.
+fn panel(it: &Item, tex: usize, pic: &Pic) -> Model {
+    let (mut w, mut h) = (SCREEN, SCREEN * pic.tall);
+    let most = SCREEN * room(it.h);
+    if h > most { w *= most / h; h = most; }
+    let top = (it.h * 0.4 + 1.0 + h / 2.0).min(it.h - 0.35).max(0.3 + h);
+    let base = it.at.add(it.out.mul(1.56));
+    let (l, r) = (base.sub(it.tan.mul(w / 2.0)), base.add(it.tan.mul(w / 2.0)));
+    let at = |p: V3, y: f32| V3::new(p.x, y, p.z);
+    let lit = 1.05;
+    let mut m = Model::new();
+    face(&mut m, vx(at(l, top - h), 0.0, pic.v1, lit), vx(at(r, top - h), 1.0, pic.v1, lit), vx(at(r, top), 1.0, 0.0, lit), vx(at(l, top), 0.0, 0.0, lit), Mat::Tex(tex), it.out);
+    m.bound();
+    m
+}
+
 // ─────────────────────────────── the city ──────────────────────────────
 
-struct Item { e: Entry, at: V3, out: V3, tan: V3, h: f32, model: Model }
+struct Item { e: Entry, at: V3, out: V3, tan: V3, h: f32, model: Model, look: Look, panel: Option<Model> }
 
-struct City { dir: PathBuf, items: Vec<Item>, ground: Model, beacon: Model, reach: f32, dirs: usize, bytes: u64, more: usize, error: Option<String> }
+/// Whether a tower shows its file: not yet asked, being read, nothing to
+/// show, or shown.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Look { New, Asked, Blank, On }
+
+/// The cities built so far, so a picture read for one is never put on another.
+static BUILT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct City { id: u32, dir: PathBuf, items: Vec<Item>, ground: Model, beacon: Model, reach: f32, dirs: usize, bytes: u64, more: usize, error: Option<String> }
 
 impl City {
     fn build(dir: &Path, hidden: bool, tx: &Tx) -> City {
+        let id = BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (mut entries, error) = match scan(dir, hidden) {
             Ok(v) => (v, None),
             Err(e) => (Vec::new(), Some(e)),
@@ -564,8 +711,9 @@ impl City {
             .enumerate()
             .map(|(i, (e, (at, out, tan)))| {
                 let h = height(&e);
-                let model = if e.kind == Kind::Dir { gate(at, out, tan) } else { tower(at, h, tx.tower[e.kind as usize], tx.roof[e.kind as usize], hash(i as i32, 3, 11)) };
-                Item { e, at, out, tan, h, model }
+                let model = if e.kind == Kind::Dir { gate(at, out, tan) } else { tower(at, out, tan, h, tx.tower[e.kind as usize], tx.roof[e.kind as usize], hash(i as i32, 3, 11)) };
+                let look = if shows(&e) { Look::New } else { Look::Blank };
+                Item { e, at, out, tan, h, model, look, panel: None }
             })
             .collect();
         let reach = items.last().map(|it| it.at.len()).unwrap_or(16.0) + 10.0;
@@ -584,7 +732,7 @@ impl City {
         ring(&mut beacon, V3::new(0.0, 0.0, 0.0), 3.0, 3.6, Mat::Flat(0x9ff6ff), 1.2);
         ring(&mut beacon, V3::new(0.0, 0.0, 0.0), 6.0, 6.3, Mat::Flat(0x3de8ff), 1.0);
         beacon.bound();
-        City { dir: dir.to_path_buf(), items, ground, beacon, reach, dirs, bytes, more, error }
+        City { id, dir: dir.to_path_buf(), items, ground, beacon, reach, dirs, bytes, more, error }
     }
 }
 
@@ -626,6 +774,12 @@ struct Neon {
     /// Time toward the next step while Up or Down is held.
     step: f32,
     pick: Option<(PathBuf, String, bool)>,
+    /// The textures of the towers' screens and the tower that has each.
+    slots: [usize; SHOWS],
+    owner: [Option<usize>; SHOWS],
+    /// The file reader, and whether it is reading.
+    loader: Option<Loader>,
+    busy: bool,
 }
 
 fn cam_of(pos: V3, look: V3) -> Cam3 {
@@ -640,6 +794,7 @@ impl Neon {
         let tower = Kind::ALL.map(|k| scene.texture(tower_tex(k.color(), 30 + k as u32)));
         let roof = Kind::ALL.map(|k| scene.texture(roof_tex(k.color())));
         let tx = Tx { tower, roof, grid: scene.texture(grid_tex()), vortex: scene.texture(vortex_tex()), streak: scene.texture(streak_tex()), chevron: scene.texture(chevron_tex()) };
+        let slots = [(); SHOWS].map(|_| scene.texture(Texture::solid(BLACK)));
         let hidden = pick.as_deref().is_some_and(|n| n.starts_with('.'));
         let city = City::build(dir, hidden, &tx);
         let sel = pick.and_then(|n| city.items.iter().position(|it| it.e.name == n)).unwrap_or(0);
@@ -647,7 +802,7 @@ impl Neon {
         let mut n = Neon {
             scene, tx, sky: Sky::new(), glow: Glow::new(), tunnel, city, sel, hidden, over: false,
             cam: (V3::new(0.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0)), shown: cam_of(V3::new(0.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0)),
-            trans: None, time: 0.0, step: 0.0, pick: None,
+            trans: None, time: 0.0, step: 0.0, pick: None, slots, owner: [None; SHOWS], loader: None, busy: false,
         };
         n.arrive();
         n.trans = Some(Trans { way: Way::Boot, t: 0.0, from: n.cam, next: None, gate: (V3::default(), V3::default()) });
@@ -678,10 +833,79 @@ impl Neon {
 
     fn switch(&mut self, tr: &mut Trans) {
         let Some((dir, pick)) = tr.next.take() else { return };
-        self.city = City::build(&dir, self.hidden, &self.tx);
+        self.open(&dir);
         self.sel = pick.and_then(|n| self.city.items.iter().position(|it| it.e.name == n)).unwrap_or(0);
         self.over = false;
         self.arrive();
+    }
+
+    /// The city of a folder; the screens of the last one go dark.
+    fn open(&mut self, dir: &Path) {
+        self.city = City::build(dir, self.hidden, &self.tx);
+        self.owner = [None; SHOWS];
+    }
+
+    /// How far a tower stands from where the camera looks when it stops.
+    fn off(&self, i: usize, focus: V3) -> f32 { self.city.items[i].at.sub(focus).len() }
+
+    /// Ask the reader for the nearest tower in sight that has no screen
+    /// yet, while it would get one: a free texture, or one held by a tower
+    /// farther off.
+    fn feed(&mut self) {
+        if self.busy || self.over || matches!(self.trans.as_ref().map(|t| t.stage()), Some(Stage::Lead(_) | Stage::Tunnel(_))) { return; }
+        let (pos, focus) = self.view();
+        let ahead = focus.sub(pos);
+        let limit = if self.owner.iter().all(Option::is_some) {
+            self.owner.iter().flatten().map(|&i| self.off(i, focus)).fold(0.0, f32::max).min(REACH)
+        } else {
+            REACH
+        };
+        let best = (0..self.city.items.len())
+            .filter(|&i| self.city.items[i].look == Look::New && self.city.items[i].at.sub(pos).dot(ahead) > 0.0)
+            .map(|i| (i, self.off(i, focus)))
+            .filter(|&(_, d)| d < limit)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, _)) = best else { return };
+        let ld = self.loader.get_or_insert_with(Loader::start);
+        let it = &mut self.city.items[i];
+        let ask = Ask { city: self.city.id, idx: i, path: self.city.dir.join(&it.e.name), kind: it.e.kind, room: room(it.h) };
+        if ld.ask.send(ask).is_ok() {
+            it.look = Look::Asked;
+            self.busy = true;
+        }
+    }
+
+    /// Put up the screens the reader has made, each in a free texture or
+    /// in the one of the tower farthest off.
+    fn take_shows(&mut self) {
+        let Some(ld) = &self.loader else { return };
+        let got: Vec<Got> = ld.got.try_iter().collect();
+        if got.is_empty() { return; }
+        let focus = self.view().1;
+        for g in got {
+            self.busy = false;
+            if g.city != self.city.id { continue; }
+            let Some(pic) = g.pic else { self.city.items[g.idx].look = Look::Blank; continue };
+            let s = match self.owner.iter().position(Option::is_none) {
+                Some(s) => s,
+                None => {
+                    let (s, far) = (0..SHOWS).map(|s| (s, self.off(self.owner[s].unwrap_or(0), focus))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0, 0.0));
+                    if far <= self.off(g.idx, focus) { self.city.items[g.idx].look = Look::New; continue; }
+                    if let Some(old) = self.owner[s] {
+                        self.city.items[old].look = Look::New;
+                        self.city.items[old].panel = None;
+                    }
+                    s
+                }
+            };
+            let tex = self.slots[s];
+            let model = panel(&self.city.items[g.idx], tex, &pic);
+            self.scene.textures[tex] = pic.tex;
+            self.owner[s] = Some(g.idx);
+            let it = &mut self.city.items[g.idx];
+            it.panel = Some(model);
+            it.look = Look::On;
+        }
     }
 
     /// A key during a jump ends it at once, so a quick hand is never held up.
@@ -705,10 +929,32 @@ impl Neon {
         }
     }
 
+    /// How tall a tower stands, so none hides the pick: 1 at full height,
+    /// less when it is between the camera and the pick and sinks out of
+    /// the way.
+    fn duck(&self, i: usize) -> f32 {
+        let Some(p) = self.city.items.get(self.sel) else { return 1.0 };
+        if i == self.sel || self.over { return 1.0; }
+        let (c, it) = (self.cam.0, &self.city.items[i]);
+        let d = V3::new(p.at.x - c.x, 0.0, p.at.z - c.z);
+        let len2 = d.dot(d);
+        if len2 < 1.0 { return 1.0; }
+        // Where the tower is along the line from the camera to the pick
+        // (0 to 1), and how far to its side.
+        let q = V3::new(it.at.x - c.x, 0.0, it.at.z - c.z);
+        let t = q.dot(d) / len2;
+        if t <= 0.0 || t >= 0.92 { return 1.0; }
+        let side = q.sub(d.mul(t)).len();
+        if side > 4.5 { return 1.0; }
+        let sight = c.y + (self.cam.1.y - c.y) * t;
+        let low = ((sight - 1.5) / it.h).clamp(0.08, 1.0);
+        low + (1.0 - low) * ((side - 2.5) / 2.0).clamp(0.0, 1.0)
+    }
+
     fn draw_city(&mut self, f: &mut Frame) {
         let cam = cam_of(self.cam.0, self.cam.1);
         self.shown = cam;
-        let rises: Vec<f32> = (0..self.city.items.len()).map(|i| self.rise_of(i)).collect();
+        let rises: Vec<f32> = (0..self.city.items.len()).map(|i| self.rise_of(i) * self.duck(i)).collect();
         let Neon { scene, city, sky, tx, sel, time, .. } = self;
         // High over the city the haze thins, or the whole of it goes purple.
         let haze = 230.0 + cam.pos.y.max(0.0) * 1.5;
@@ -725,6 +971,7 @@ impl Neon {
                 scene.push(&it.model, &M4([[1.0, 0.0, 0.0, 0.0], [0.0, k, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
             } else {
                 scene.push(&it.model, &I);
+                if let Some(p) = &it.panel { scene.push(p, &I); }
                 if it.e.kind == Kind::Dir && d < 220.0 { vortex(&mut discs, it.at, it.out, it.tan, -*time * 1.7, tx.vortex); }
             }
         }
@@ -764,7 +1011,7 @@ impl Neon {
             .items
             .iter()
             .enumerate()
-            .filter(|&(i, it)| i != self.sel && it.at.sub(self.shown.pos).len() < 95.0)
+            .filter(|&(i, it)| i != self.sel && it.at.sub(self.shown.pos).len() < 95.0 && self.duck(i) > 0.99)
             .filter_map(|(i, it)| {
                 let p = view.apply(V3::new(it.at.x, (it.h + 1.2).min(eye.max(1.0)), it.at.z));
                 if p.z < 1.0 { return None; }
@@ -773,19 +1020,21 @@ impl Neon {
             })
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // The nearest names first; a name that would cover one already
-        // placed is left out.
+        // The nearest names first, the near ones twice as big, each on a
+        // dark plate; a name that would cover one already placed is left out.
         let mut placed: Vec<(i32, i32, i32, i32)> = Vec::new();
-        for &(_, i, sx, sy) in &near {
+        for &(z, i, sx, sy) in &near {
             if placed.len() == 14 { break; }
             let it = &self.city.items[i];
             let name = fit(&it.e.name, 24);
-            let w = Frame::text_width(&name, true, 1);
-            let (x, y) = (sx as i32 / U - w / 2, sy as i32 / U - 8);
-            let r = (x - 4, y - 2, x + w + 4, y + 10);
+            let k = if z < 32.0 { 2 } else { 1 };
+            let w = Frame::text_width(&name, true, k);
+            let (x, y) = (sx as i32 / U - w / 2, sy as i32 / U - 7 * k);
+            let r = (x - 3 * k, y - 2 * k, x + w + 2 * k, y + 9 * k);
             if placed.iter().any(|p| r.0 < p.2 && p.0 < r.2 && r.1 < p.3 && p.1 < r.3) { continue; }
             placed.push(r);
-            say(f, x, y, &name, mix(it.e.kind.color(), WHITE, 0.25), 1);
+            plate(f, r, it.e.kind.color());
+            say(f, x, y, &name, mix(it.e.kind.color(), WHITE, 0.7), k);
         }
     }
 
@@ -828,6 +1077,7 @@ impl Game for Neon {
             self.pick = Some((d, n, false));
             return Flow::Quit;
         }
+        self.take_shows();
         let keys = [Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter, Key::Backspace, Key::Char('o'), Key::Char('a')];
         if self.trans.is_some() && keys.iter().any(|&k| input.pressed(k)) { self.finish(); }
         self.time += dt;
@@ -856,8 +1106,8 @@ impl Game for Neon {
                 self.step += dt;
                 if self.step >= 0.06 { self.step = 0.0; go = hold; }
             } else { self.step = 0.0; }
-            if go > 0 && self.sel + 1 < n { self.sel += 1; }
-            if go < 0 && self.sel > 0 { self.sel -= 1; }
+            // Past either end the pick goes round to the other.
+            if go != 0 && n > 0 { self.sel = (self.sel as i32 + go).rem_euclid(n as i32) as usize; }
             if input.pressed(Key::Right) || input.pressed(Key::Enter) {
                 if let Some(it) = self.city.items.get(self.sel) {
                     if it.e.kind == Kind::Dir {
@@ -880,10 +1130,12 @@ impl Game for Neon {
             if input.pressed(Key::Char('a')) {
                 let (_, name) = self.here();
                 self.hidden = !self.hidden;
-                self.city = City::build(&self.city.dir.clone(), self.hidden, &self.tx);
+                let dir = self.city.dir.clone();
+                self.open(&dir);
                 self.sel = self.city.items.iter().position(|it| it.e.name == name).unwrap_or(0);
             }
         }
+        self.feed();
         let still = matches!(self.trans.as_ref().map(|t| t.stage()), None | Some(Stage::Rise(_)));
         if still {
             let (tp, tl) = self.view();
@@ -891,7 +1143,8 @@ impl Game for Neon {
             self.cam = (self.cam.0.lerp(tp, k), self.cam.1.lerp(tl, k));
             if self.trans.is_none() && self.cam.0.sub(tp).len() < 0.02 && self.cam.1.sub(tl).len() < 0.02 {
                 self.cam = (tp, tl);
-                return Flow::Wait;
+                // A screen still being read keeps the loop awake to show it.
+                return if self.busy { Flow::Continue } else { Flow::Wait };
             }
         }
         Flow::Continue
@@ -926,6 +1179,19 @@ fn say(f: &mut Frame, x: i32, y: i32, s: &str, c: Rgb, scale: i32) {
     let (x, y, scale) = (x * U, y * U, scale * U);
     f.text_scaled(x + scale, y + scale, s, BLACK, true, scale);
     f.text_scaled(x, y, s, c, true, scale);
+}
+
+/// A dark plate under a name, in the HUD's layout size, with a line in
+/// the colour of its kind along the bottom.
+fn plate(f: &mut Frame, r: (i32, i32, i32, i32), col: Rgb) {
+    let (x0, y0, x1, y1) = ((r.0 * U).max(0), (r.1 * U).max(0), (r.2 * U).min(W), (r.3 * U).min(H));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = &mut f.px[(y * W + x) as usize];
+            *p = mix(*p, 0x02030a, 0.72);
+        }
+    }
+    f.rect(x0, y1 - U, x1 - x0, U, col);
 }
 
 /// At most `n` letters, cut in the middle; a letter the font lacks shows
@@ -1085,6 +1351,72 @@ mod tests {
     }
 
     #[test]
+    fn up_and_down_go_round_at_the_ends() {
+        let dir = std::env::temp_dir().join(format!("neon-wrap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a", "b", "c"] { std::fs::write(dir.join(n), "x").unwrap(); }
+        let mut n = Neon::new(&dir, None);
+        n.finish();
+        let key = |n: &mut Neon, k: Key| {
+            let mut input = Input::new();
+            input.inject(k);
+            n.update(&input, 1.0 / 30.0);
+        };
+        key(&mut n, Key::Up);
+        assert_eq!(n.sel, 2);
+        key(&mut n, Key::Down);
+        assert_eq!(n.sel, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_is_told_from_the_rest_by_its_bytes() {
+        assert_eq!(text_of(b"fn main() {}\n"), Some("fn main() {}\n"));
+        assert_eq!(text_of(b"PNG\x00\x01"), None);
+        assert_eq!(text_of(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3"), None);
+        // A letter cut in two by the end of the read is dropped.
+        assert_eq!(text_of("blå".as_bytes().split_last().unwrap().1), Some("bl"));
+        assert_eq!(text_of(b"  \n "), None);
+    }
+
+    #[test]
+    fn a_screen_stays_on_its_tower() {
+        let tex = Texture::solid(BLACK);
+        for size in [1u64, 100, 2000, 5000, 40_000, 3_000_000, u64::MAX] {
+            for tall in [0.2, 0.62, 1.0, 2.0, 4.0] {
+                let mut e = entry("f", Kind::Image);
+                e.size = size;
+                let h = height(&e);
+                let it = Item { e, at: V3::new(20.0, 0.0, 0.0), out: V3::new(1.0, 0.0, 0.0), tan: V3::new(0.0, 0.0, 1.0), h, model: Model::new(), look: Look::New, panel: None };
+                let pic = Pic { tex: tex.clone(), tall, v1: 1.0 };
+                let m = panel(&it, 0, &pic);
+                for v in &m.verts {
+                    assert!(v.p.y >= 0.25 && v.p.y <= h, "size {size} tall {tall}: y {} on a tower {h} high", v.p.y);
+                    assert!((v.p.z).abs() <= 1.5, "wider than the front");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tower_gets_the_picture_or_the_text_of_its_file() {
+        let dir = std::env::temp_dir().join(format!("neon-show-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("wide.png");
+        image::RgbImage::from_pixel(40, 20, image::Rgb([255, 0, 0])).save(&png).unwrap();
+        let pic = preview(&png, Kind::Image, 2.0).expect("a picture");
+        assert_eq!(pic.tall, 0.5);
+        assert_eq!(pic.tex.texel(0, 0.5, 0.5), 0xff0000);
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, "hello").unwrap();
+        assert!(preview(&txt, Kind::Doc, 1.0).is_some());
+        std::fs::write(&txt, [0u8, 1, 2]).unwrap();
+        assert!(preview(&txt, Kind::Doc, 1.0).is_none());
+        assert!(preview(&dir, Kind::Doc, 1.0).is_none(), "a folder is never opened");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_still_city_sleeps() {
         let dir = std::env::temp_dir().join(format!("neon-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -1092,11 +1424,14 @@ mod tests {
         let mut n = Neon::new(&dir, None);
         let input = Input::new();
         let mut flow = Flow::Continue;
-        for _ in 0..300 {
+        for _ in 0..600 {
             flow = n.update(&input, 1.0 / 30.0);
             if flow == Flow::Wait { break; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(flow, Flow::Wait, "the camera never came to rest");
+        let a = n.city.items.iter().find(|it| it.e.name == "a.txt").unwrap();
+        assert_eq!(a.look, Look::On, "the text file shows on its tower");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
