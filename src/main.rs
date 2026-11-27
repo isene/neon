@@ -18,8 +18,23 @@ use std::f32::consts::{PI, TAU};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+/// The picture in pixels, and how much the text is scaled up. The
+/// `film` feature renders frames for a video at 1920x1080.
+#[cfg(not(feature = "film"))]
 const W: i32 = 960;
+#[cfg(not(feature = "film"))]
 const H: i32 = 600;
+#[cfg(not(feature = "film"))]
+const U: i32 = 1;
+#[cfg(feature = "film")]
+const W: i32 = 1920;
+#[cfg(feature = "film")]
+const H: i32 = 1080;
+#[cfg(feature = "film")]
+const U: i32 = 2;
+/// The size the HUD is laid out in, before the text is scaled up.
+const VW: i32 = W / U;
+const VH: i32 = H / U;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FOCAL: f32 = W as f32 * 0.62;
 const UP: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 };
@@ -754,23 +769,34 @@ impl Neon {
                 let p = view.apply(V3::new(it.at.x, (it.h + 1.2).min(eye.max(1.0)), it.at.z));
                 if p.z < 1.0 { return None; }
                 let (sx, sy) = (W as f32 / 2.0 + p.x * FOCAL / p.z, H as f32 / 2.0 - p.y * FOCAL / p.z);
-                (sx >= 0.0 && sx < W as f32 && sy >= 50.0 && sy < H as f32 - 64.0).then_some((p.z, i, sx, sy))
+                (sx >= 0.0 && sx < W as f32 && sy >= 50.0 * U as f32 && sy < (H - 64 * U) as f32).then_some((p.z, i, sx, sy))
             })
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for &(_, i, sx, sy) in near.iter().take(14) {
+        // The nearest names first; a name that would cover one already
+        // placed is left out.
+        let mut placed: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for &(_, i, sx, sy) in &near {
+            if placed.len() == 14 { break; }
             let it = &self.city.items[i];
             let name = fit(&it.e.name, 24);
             let w = Frame::text_width(&name, true, 1);
-            say(f, sx as i32 - w / 2, sy as i32 - 8, &name, mix(it.e.kind.color(), WHITE, 0.25), 1);
+            let (x, y) = (sx as i32 / U - w / 2, sy as i32 / U - 8);
+            let r = (x - 4, y - 2, x + w + 4, y + 10);
+            if placed.iter().any(|p| r.0 < p.2 && p.0 < r.2 && r.1 < p.3 && p.1 < r.3) { continue; }
+            placed.push(r);
+            say(f, x, y, &name, mix(it.e.kind.color(), WHITE, 0.25), 1);
         }
     }
 
     fn hud(&self, f: &mut Frame) {
         let (w, h) = (W - 1, H - 1);
-        for (x, y, sx, sy) in [(6, 6, 1, 1), (w - 6, 6, -1, 1), (6, h - 6, 1, -1), (w - 6, h - 6, -1, -1)] {
-            f.line(x, y, x + 24 * sx, y, HUD);
-            f.line(x, y, x, y + 16 * sy, HUD);
+        let m = 6 * U;
+        for (x, y, sx, sy) in [(m, m, 1, 1), (w - m, m, -1, 1), (m, h - m, 1, -1), (w - m, h - m, -1, -1)] {
+            for t in 0..U {
+                f.line(x, y + t * sy, x + 24 * U * sx, y + t * sy, HUD);
+                f.line(x + t * sx, y, x + t * sx, y + 16 * U * sy, HUD);
+            }
         }
         say(f, 18, 16, &fit(&show_path(&self.city.dir), 74), HUD, 2);
         let mut line = format!("{} folders   {} files   {}", self.city.dirs, self.city.items.len() - self.city.dirs, human(self.city.bytes));
@@ -778,20 +804,20 @@ impl Neon {
         if let Some(e) = &self.city.error { line = format!("cannot read: {e}"); }
         say(f, 18, 36, &line, 0x8fa8d8, 1);
         let ver = format!("neon {VERSION}");
-        say(f, W - 18 - Frame::text_width(&ver, true, 1), 16, &ver, 0x5a6a90, 1);
+        say(f, VW - 18 - Frame::text_width(&ver, true, 1), 16, &ver, 0x5a6a90, 1);
         if let Some(it) = self.city.items.get(self.sel) {
-            say(f, 18, H - 58, &fit(&it.e.name, 70), it.e.kind.color(), 2);
+            say(f, 18, VH - 58, &fit(&it.e.name, 70), it.e.kind.color(), 2);
             let mut info = if it.e.kind == Kind::Dir { "folder".to_string() } else { format!("{}   {}", it.e.kind.word(), human(it.e.size)) };
             info += &format!("   {}   changed {}", perms(it.e.mode), ago(it.e.mtime, now()));
             if let Some(l) = &it.e.link { info += &format!("   -> {l}"); }
-            say(f, 18, H - 36, &fit(&info, 140), 0xc8d4f0, 1);
+            say(f, 18, VH - 36, &fit(&info, 140), 0xc8d4f0, 1);
             let n = format!("{} / {}", self.sel + 1, self.city.items.len());
-            say(f, W - 18 - Frame::text_width(&n, true, 2), H - 58, &n, HUD, 2);
+            say(f, VW - 18 - Frame::text_width(&n, true, 2), VH - 58, &n, HUD, 2);
         } else if self.city.error.is_none() {
-            say(f, 18, H - 58, "an empty folder", 0x8fa8d8, 2);
+            say(f, 18, VH - 58, "an empty folder", 0x8fa8d8, 2);
         }
         let keys = "Up Down pick    Right open    Left back    o whole city    a hidden    q to pointer";
-        say(f, W / 2 - Frame::text_width(keys, true, 1) / 2, H - 18, keys, 0x5a6a90, 1);
+        say(f, VW / 2 - Frame::text_width(keys, true, 1) / 2, VH - 18, keys, 0x5a6a90, 1);
     }
 }
 
@@ -895,8 +921,9 @@ impl Game for Neon {
 
 // ─────────────────────────────── words ─────────────────────────────────
 
-/// Text with a shadow, so it reads over bright towers.
+/// Text with a shadow, so it reads over bright towers; placed in the HUD's layout size.
 fn say(f: &mut Frame, x: i32, y: i32, s: &str, c: Rgb, scale: i32) {
+    let (x, y, scale) = (x * U, y * U, scale * U);
     f.text_scaled(x + scale, y + scale, s, BLACK, true, scale);
     f.text_scaled(x, y, s, c, true, scale);
 }

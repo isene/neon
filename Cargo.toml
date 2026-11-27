@@ -15,3 +15,7 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[features]
+# Frames for a video: 1920x1080, text twice as big.
+film = []
