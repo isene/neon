@@ -1,6 +1,6 @@
 [package]
 name = "neon"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A folder as a neon city at night: pointer's 3D mode"
 license = "Unlicense"

@@ -11,7 +11,8 @@ picture shows itself, a text file its first lines.
 neon is the 3D mode of the file manager [pointer](https://github.com/isene/pointer).
 In pointer, `Ctrl-W` opens the folder you are in; quit neon and pointer is
 where you went, on the item you picked. It also runs on its own:
-`neon [folder or file]`, and it prints the picked path when it quits.
+`neon [folder or file]`. Then Right opens a file with `xdg-open` (`open` on
+macOS) and neon stays, and q prints the picked path as it quits.
 
 It draws with [funkey](https://github.com/isene/funkey), in real pixels in
 a terminal that shows images (kitty graphics) and in half-block cells
@@ -22,7 +23,7 @@ elsewhere. When the camera has stopped, neon sleeps until the next key.
 | Key | Does |
 |---|---|
 | Up, Down | Pick the next or the one before; past either end it goes round |
-| Right, Enter | Fly into a folder, or open a file in pointer |
+| Right, Enter | Fly into a folder, or open a file |
 | Left, Backspace | Fly up to the parent folder |
 | o | Overview of the whole city, and back |
 | a | Show or hide dot files |

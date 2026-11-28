@@ -780,6 +780,8 @@ struct Neon {
     /// The file reader, and whether it is reading.
     loader: Option<Loader>,
     busy: bool,
+    /// Whether pointer runs neon and opens the picked file itself.
+    pointer: bool,
 }
 
 fn cam_of(pos: V3, look: V3) -> Cam3 {
@@ -803,6 +805,7 @@ impl Neon {
             scene, tx, sky: Sky::new(), glow: Glow::new(), tunnel, city, sel, hidden, over: false,
             cam: (V3::new(0.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0)), shown: cam_of(V3::new(0.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0)),
             trans: None, time: 0.0, step: 0.0, pick: None, slots, owner: [None; SHOWS], loader: None, busy: false,
+            pointer: std::env::var_os("POINTER_PICK").is_some(),
         };
         n.arrive();
         n.trans = Some(Trans { way: Way::Boot, t: 0.0, from: n.cam, next: None, gate: (V3::default(), V3::default()) });
@@ -1065,7 +1068,8 @@ impl Neon {
         } else if self.city.error.is_none() {
             say(f, 18, VH - 58, "an empty folder", 0x8fa8d8, 2);
         }
-        let keys = "Up Down pick    Right open    Left back    o whole city    a hidden    q to pointer";
+        let keys = if self.pointer { "Up Down pick    Right open    Left back    o whole city    a hidden    q to pointer" }
+                   else { "Up Down pick    Right open    Left back    o whole city    a hidden    q quit" };
         say(f, VW / 2 - Frame::text_width(keys, true, 1) / 2, VH - 18, keys, 0x5a6a90, 1);
     }
 }
@@ -1115,8 +1119,12 @@ impl Game for Neon {
                         self.trans = Some(Trans { way: Way::In, t: 0.0, from: self.cam, next: Some((self.city.dir.join(&it.e.name), None)), gate });
                     } else {
                         let (d, n) = self.here();
-                        self.pick = Some((d, n, true));
-                        return Flow::Quit;
+                        if !self.pointer {
+                            launch(&d.join(&n));
+                        } else {
+                            self.pick = Some((d, n, true));
+                            return Flow::Quit;
+                        }
                     }
                 }
             }
@@ -1245,6 +1253,25 @@ fn ago(t: i64, now: i64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
+/// Opens a file the way the desktop does, for neon without pointer. A
+/// thread waits for the opener, so it leaves no zombie behind.
+#[cfg(not(test))]
+fn launch(path: &Path) {
+    use std::process::{Command, Stdio};
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let child = Command::new(opener).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || { let _ = child.wait(); });
+    }
+}
+
+#[cfg(test)]
+thread_local! { static LAUNCHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// In tests, a file to open is only noted, so no program starts.
+#[cfg(test)]
+fn launch(path: &Path) { LAUNCHED.with(|l| l.borrow_mut().push(path.to_path_buf())); }
+
 /// What pointer reads back: the folder, the name picked in it, and
 /// `open` when the file should open.
 fn pick_text(dir: &Path, name: &str, open: bool) -> String {
@@ -1348,6 +1375,25 @@ mod tests {
         assert_eq!(ago(0, 30), "just now");
         assert_eq!(perms(0o755), "rwxr-xr-x");
         assert_eq!(fit("abcdefghij", 6), "ab..ij");
+    }
+
+    #[test]
+    fn on_its_own_neon_opens_a_file_and_stays() {
+        let dir = std::env::temp_dir().join(format!("neon-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let mut n = Neon::new(&dir, None);
+        n.pointer = false;
+        n.finish();
+        let mut input = Input::new();
+        input.inject(Key::Right);
+        assert!(!matches!(n.update(&input, 1.0 / 30.0), Flow::Quit));
+        assert!(n.pick.is_none());
+        assert_eq!(LAUNCHED.with(|l| l.borrow().clone()), vec![dir.join("a.txt")]);
+        n.pointer = true;
+        assert!(matches!(n.update(&input, 1.0 / 30.0), Flow::Quit));
+        assert_eq!(n.pick, Some((dir.clone(), "a.txt".into(), true)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
