@@ -11,7 +11,8 @@
 //!     neon [folder]
 //!
 //! Up and Down pick, Right opens, Left goes up, o shows the whole city,
-//! a shows hidden files, q goes back to pointer with the pick. When
+//! a shows hidden files, t switches to trek (the folder as a star
+//! system, in `trek.rs`), q goes back to pointer with the pick. When
 //! nothing moves, nothing runs: the loop sleeps until a key goes down.
 
 use funkey::noise::{fbm, hash, smooth};
@@ -21,6 +22,9 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+
+mod trek;
+use trek::{Ship, Trek};
 
 /// The picture in pixels, and how much the text is scaled up. The
 /// `film` feature renders frames for a video at 1920x1080.
@@ -694,7 +698,7 @@ static BUILT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 struct City { id: u32, dir: PathBuf, items: Vec<Item>, ground: Model, beacon: Model, reach: f32, dirs: usize, bytes: u64, more: usize, error: Option<String> }
 
 impl City {
-    fn build(dir: &Path, hidden: bool, tx: &Tx) -> City {
+    fn build(dir: &Path, hidden: bool, tx: &Tx, view: View) -> City {
         let id = BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (mut entries, error) = match scan(dir, hidden) {
             Ok(v) => (v, None),
@@ -704,19 +708,22 @@ impl City {
         entries.truncate(MOST);
         let dirs = entries.iter().filter(|e| e.kind == Kind::Dir).count();
         let bytes = entries.iter().filter(|e| e.kind != Kind::Dir).map(|e| e.size).sum();
-        let spots = spiral(entries.len());
+        let trek = view == View::Trek;
+        // In trek a body is drawn from the models all bodies share, and h is its radius.
+        let sizes: Vec<f32> = entries.iter().map(|e| if trek { trek::radius(e) } else { height(e) }).collect();
+        let spots = if trek { trek::orbits(&sizes) } else { spiral(entries.len()) };
         let items: Vec<Item> = entries
             .into_iter()
-            .zip(spots)
+            .zip(spots.into_iter().zip(sizes))
             .enumerate()
-            .map(|(i, (e, (at, out, tan)))| {
-                let h = height(&e);
-                let model = if e.kind == Kind::Dir { gate(at, out, tan) } else { tower(at, out, tan, h, tx.tower[e.kind as usize], tx.roof[e.kind as usize], hash(i as i32, 3, 11)) };
+            .map(|(i, (e, ((at, out, tan), h)))| {
+                let model = if trek { Model::new() } else if e.kind == Kind::Dir { gate(at, out, tan) } else { tower(at, out, tan, h, tx.tower[e.kind as usize], tx.roof[e.kind as usize], hash(i as i32, 3, 11)) };
                 let look = if shows(&e) { Look::New } else { Look::Blank };
                 Item { e, at, out, tan, h, model, look, panel: None }
             })
             .collect();
         let reach = items.last().map(|it| it.at.len()).unwrap_or(16.0) + 10.0;
+        if trek { return City { id, dir: dir.to_path_buf(), items, ground: Model::new(), beacon: Model::new(), reach, dirs, bytes, more, error }; }
         let mut ground = Model::new();
         let g = reach + 700.0;
         let gv = |x: f32, z: f32| Vert::new(V3::new(x, 0.0, z), x / 24.0, z / 24.0, 1.0);
@@ -740,6 +747,10 @@ impl City {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Way { In, Out, Boot }
+
+/// The two ways to see a folder: a city of towers, or a star system.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View { City, Trek }
 
 /// A jump between folders: the lead (into a gate, or up off the city),
 /// the tunnel, then the new city rising.
@@ -782,6 +793,12 @@ struct Neon {
     busy: bool,
     /// Whether pointer runs neon and opens the picked file itself.
     pointer: bool,
+    view: View,
+    /// What trek draws with, made the first time it is shown.
+    trek: Option<Trek>,
+    ship: Ship,
+    /// What the pick shows on trek's screen, and which entry it is.
+    screen: Option<(usize, Pic)>,
 }
 
 fn cam_of(pos: V3, look: V3) -> Cam3 {
@@ -790,7 +807,7 @@ fn cam_of(pos: V3, look: V3) -> Cam3 {
 }
 
 impl Neon {
-    fn new(dir: &Path, pick: Option<String>) -> Neon {
+    fn new(dir: &Path, pick: Option<String>, view: View) -> Neon {
         let mut scene = Scene::new(W, H);
         scene.smooth = true;
         let tower = Kind::ALL.map(|k| scene.texture(tower_tex(k.color(), 30 + k as u32)));
@@ -798,14 +815,15 @@ impl Neon {
         let tx = Tx { tower, roof, grid: scene.texture(grid_tex()), vortex: scene.texture(vortex_tex()), streak: scene.texture(streak_tex()), chevron: scene.texture(chevron_tex()) };
         let slots = [(); SHOWS].map(|_| scene.texture(Texture::solid(BLACK)));
         let hidden = pick.as_deref().is_some_and(|n| n.starts_with('.'));
-        let city = City::build(dir, hidden, &tx);
+        let trek = (view == View::Trek).then(|| Trek::new(&mut scene, tx.vortex));
+        let city = City::build(dir, hidden, &tx, view);
         let sel = pick.and_then(|n| city.items.iter().position(|it| it.e.name == n)).unwrap_or(0);
         let tunnel = tunnel_model(tx.streak);
         let mut n = Neon {
             scene, tx, sky: Sky::new(), glow: Glow::new(), tunnel, city, sel, hidden, over: false,
             cam: (V3::new(0.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0)), shown: cam_of(V3::new(0.0, 0.0, 0.0), V3::new(0.0, 0.0, 1.0)),
             trans: None, time: 0.0, step: 0.0, pick: None, slots, owner: [None; SHOWS], loader: None, busy: false,
-            pointer: std::env::var_os("POINTER_PICK").is_some(),
+            pointer: std::env::var_os("POINTER_PICK").is_some(), view, trek, ship: Ship::new(), screen: None,
         };
         n.arrive();
         n.trans = Some(Trans { way: Way::Boot, t: 0.0, from: n.cam, next: None, gate: (V3::default(), V3::default()) });
@@ -829,6 +847,7 @@ impl Neon {
 
     /// The camera high above, to swoop down onto a city just built.
     fn arrive(&mut self) {
+        if self.view == View::Trek { return self.arrive_trek(); }
         let (p, l) = self.view();
         let out = self.city.items.get(self.sel).map(|it| it.out).unwrap_or(V3::new(0.0, 0.0, -1.0));
         self.cam = (p.add(UP.mul(55.0)).add(out.mul(45.0)), l);
@@ -844,8 +863,9 @@ impl Neon {
 
     /// The city of a folder; the screens of the last one go dark.
     fn open(&mut self, dir: &Path) {
-        self.city = City::build(dir, self.hidden, &self.tx);
+        self.city = City::build(dir, self.hidden, &self.tx, self.view);
         self.owner = [None; SHOWS];
+        self.screen = None;
     }
 
     /// How far a tower stands from where the camera looks when it stops.
@@ -914,7 +934,28 @@ impl Neon {
     /// A key during a jump ends it at once, so a quick hand is never held up.
     fn finish(&mut self) {
         if let Some(mut tr) = self.trans.take() { self.switch(&mut tr); }
-        self.cam = self.view();
+        if self.view == View::Trek {
+            let (spot, face) = self.berth_here();
+            self.ship.place(spot, face);
+            self.cam = self.trek_view();
+        } else {
+            self.cam = self.view();
+        }
+    }
+
+    /// From the city to trek or back, at the same pick; trek's models are
+    /// made the first time. The choice is kept for the next start.
+    fn flip(&mut self) {
+        let (_, name) = self.here();
+        self.view = if self.view == View::City { View::Trek } else { View::City };
+        if self.view == View::Trek && self.trek.is_none() { self.trek = Some(Trek::new(&mut self.scene, self.tx.vortex)); }
+        let dir = self.city.dir.clone();
+        self.open(&dir);
+        self.sel = self.city.items.iter().position(|it| it.e.name == name).unwrap_or(0);
+        self.over = false;
+        self.arrive();
+        self.trans = Some(Trans { way: Way::Boot, t: 0.0, from: self.cam, next: None, gate: (V3::default(), V3::default()) });
+        remember(self.view);
     }
 
     fn here(&self) -> (PathBuf, String) {
@@ -937,7 +978,7 @@ impl Neon {
     /// the way.
     fn duck(&self, i: usize) -> f32 {
         let Some(p) = self.city.items.get(self.sel) else { return 1.0 };
-        if i == self.sel || self.over { return 1.0; }
+        if i == self.sel || self.over || self.view == View::Trek { return 1.0; }
         let (c, it) = (self.cam.0, &self.city.items[i]);
         let d = V3::new(p.at.x - c.x, 0.0, p.at.z - c.z);
         let len2 = d.dot(d);
@@ -994,12 +1035,15 @@ impl Neon {
     }
 
     fn draw_tunnel(&mut self, f: &mut Frame, t: f32, way: Way) {
-        let z = if way == Way::In { t * 330.0 } else { 230.0 - t * 330.0 };
+        // In trek the ship flies on ahead of the camera, both ways.
+        let ahead = way == Way::In || self.view == View::Trek;
+        let z = if ahead { t * 330.0 } else { 230.0 - t * 330.0 };
         let cam = Cam3 { pos: V3::new(0.0, 0.0, z), yaw: 0.0, pitch: 0.0, focal: FOCAL * 0.8 };
         let spin = if way == Way::In { t * 2.4 } else { -t * 2.4 };
         self.scene.fog = Some((0xcff4ff, 110.0));
         self.scene.begin(&cam);
         self.scene.push(&self.tunnel, &M4::rotate_z(spin));
+        if self.view == View::Trek { self.ship_in_tunnel(z, t); }
         self.scene.render(f, &|_| 0xeafcff);
     }
 
@@ -1009,14 +1053,16 @@ impl Neon {
         // A name floats over its roof, or at eye height on a tower
         // taller than the eye.
         let eye = self.shown.pos.y - 0.8;
+        let trek = self.view == View::Trek;
         let mut near: Vec<(f32, usize, f32, f32)> = self
             .city
             .items
             .iter()
             .enumerate()
-            .filter(|&(i, it)| i != self.sel && it.at.sub(self.shown.pos).len() < 95.0 && self.duck(i) > 0.99)
+            .filter(|&(i, it)| i != self.sel && it.at.sub(self.shown.pos).len() < if trek { 160.0 } else { 95.0 } && self.duck(i) > 0.99)
             .filter_map(|(i, it)| {
-                let p = view.apply(V3::new(it.at.x, (it.h + 1.2).min(eye.max(1.0)), it.at.z));
+                let top = if trek { it.at.add(UP.mul(it.h * self.rise_of(i) + 1.4)) } else { V3::new(it.at.x, (it.h + 1.2).min(eye.max(1.0)), it.at.z) };
+                let p = view.apply(top);
                 if p.z < 1.0 { return None; }
                 let (sx, sy) = (W as f32 / 2.0 + p.x * FOCAL / p.z, H as f32 / 2.0 - p.y * FOCAL / p.z);
                 (sx >= 0.0 && sx < W as f32 && sy >= 50.0 * U as f32 && sy < (H - 64 * U) as f32).then_some((p.z, i, sx, sy))
@@ -1068,8 +1114,8 @@ impl Neon {
         } else if self.city.error.is_none() {
             say(f, 18, VH - 58, "an empty folder", 0x8fa8d8, 2);
         }
-        let keys = if self.pointer { "Up Down pick    Right open    Left back    o whole city    a hidden    q to pointer" }
-                   else { "Up Down pick    Right open    Left back    o whole city    a hidden    q quit" };
+        let keys = if self.pointer { "Up Down pick    Right open    Left back    o whole city    t trek    a hidden    q to pointer" }
+                   else { "Up Down pick    Right open    Left back    o whole city    t trek    a hidden    q quit" };
         say(f, VW / 2 - Frame::text_width(keys, true, 1) / 2, VH - 18, keys, 0x5a6a90, 1);
     }
 }
@@ -1081,14 +1127,15 @@ impl Game for Neon {
             self.pick = Some((d, n, false));
             return Flow::Quit;
         }
-        self.take_shows();
-        let keys = [Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter, Key::Backspace, Key::Char('o'), Key::Char('a')];
+        if self.view == View::Trek { self.take_screen(); } else { self.take_shows(); }
+        let keys = [Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter, Key::Backspace, Key::Char('o'), Key::Char('a'), Key::Char('t')];
         if self.trans.is_some() && keys.iter().any(|&k| input.pressed(k)) { self.finish(); }
         self.time += dt;
         if let Some(mut tr) = self.trans.take() {
             tr.t += dt;
             if tr.t >= tr.lead() { self.switch(&mut tr); }
             match tr.stage() {
+                Stage::Lead(_) if self.view == View::Trek => self.lead_trek(tr.way, dt),
                 Stage::Lead(k) if tr.way == Way::In => {
                     let (c, out) = tr.gate;
                     let e = smooth(k);
@@ -1143,7 +1190,9 @@ impl Game for Neon {
                 self.open(&dir);
                 self.sel = self.city.items.iter().position(|it| it.e.name == name).unwrap_or(0);
             }
+            if input.pressed(Key::Char('t')) { self.flip(); }
         }
+        if self.view == View::Trek { return self.fly(dt); }
         self.feed();
         let still = matches!(self.trans.as_ref().map(|t| t.stage()), None | Some(Stage::Rise(_)));
         if still {
@@ -1163,6 +1212,7 @@ impl Game for Neon {
         let stage = self.trans.as_ref().map(|t| (t.stage(), t.way));
         match stage {
             Some((Stage::Tunnel(t), way)) => self.draw_tunnel(f, t, way),
+            _ if self.view == View::Trek => self.draw_trek(f),
             _ => self.draw_city(f),
         }
         self.glow.apply(f);
@@ -1175,7 +1225,7 @@ impl Game for Neon {
         };
         if !matches!(stage, Some((Stage::Tunnel(_), _))) {
             self.labels(f);
-            self.hud(f);
+            if self.view == View::Trek { self.hud_trek(f); } else { self.hud(f); }
         }
         wash(f, 0xeafcff, flash);
     }
@@ -1311,6 +1361,25 @@ fn launch(path: &Path) { LAUNCHED.with(|l| l.borrow_mut().push(path.to_path_buf(
 #[cfg(test)]
 fn in_terminal(_: &Path) -> bool { TERMINAL.with(|t| t.get()) }
 
+/// The file that keeps whether neon last showed the city or trek.
+fn view_file() -> Option<PathBuf> { std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| Path::new(&h).join(".neon/view")) }
+
+fn remembered() -> View {
+    let text = view_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    if text.trim() == "trek" { View::Trek } else { View::City }
+}
+
+#[cfg(not(test))]
+fn remember(view: View) {
+    let Some(p) = view_file() else { return };
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(p, if view == View::Trek { "trek\n" } else { "city\n" });
+}
+
+/// In tests the choice is not kept, so no test writes in the home folder.
+#[cfg(test)]
+fn remember(_: View) {}
+
 /// What pointer reads back: the folder, the name picked in it, and
 /// `open` when the file should open.
 fn pick_text(dir: &Path, name: &str, open: bool) -> String {
@@ -1320,15 +1389,19 @@ fn pick_text(dir: &Path, name: &str, open: bool) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("neon {VERSION}: a folder as a neon city at night\n\nneon [folder]\n\nUp Down pick, Right open, Left back, o the whole city, a hidden files, q quit.");
+        println!("neon {VERSION}: a folder as a neon city at night, or as a star system\n\nneon [--trek | --city] [folder]\n\nUp Down pick, Right open, Left back, o the whole city, t city or trek, a hidden files, q quit.");
         return;
     }
     if args.iter().any(|a| a == "-v" || a == "--version") {
         println!("neon {VERSION}");
         return;
     }
+    let mut view = remembered();
+    if args.iter().any(|a| a == "--trek") { view = View::Trek; }
+    if args.iter().any(|a| a == "--city") { view = View::City; }
     let start = args
-        .first()
+        .iter()
+        .find(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .or_else(|| std::env::var("POINTER_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok())
@@ -1340,7 +1413,7 @@ fn main() {
     } else {
         (start.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/")), start.file_name().map(|n| n.to_string_lossy().to_string()))
     };
-    let mut neon = Neon::new(&dir, pick);
+    let mut neon = Neon::new(&dir, pick, view);
     if let Ok(n) = std::env::var("NEON_BENCH") {
         let f = bench(&mut neon, &Input::new(), Config { width: W, height: H, fps: 30 }, n.parse().unwrap_or(60));
         if let Ok(p) = std::env::var("FUNKEY_SHOT") { let _ = std::fs::write(p, f.to_ppm()); }
@@ -1429,7 +1502,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neon-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "x").unwrap();
-        let mut n = Neon::new(&dir, None);
+        let mut n = Neon::new(&dir, None, View::City);
         n.pointer = false;
         n.finish();
         let mut input = Input::new();
@@ -1461,7 +1534,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neon-wrap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for n in ["a", "b", "c"] { std::fs::write(dir.join(n), "x").unwrap(); }
-        let mut n = Neon::new(&dir, None);
+        let mut n = Neon::new(&dir, None, View::City);
         n.finish();
         let key = |n: &mut Neon, k: Key| {
             let mut input = Input::new();
@@ -1523,11 +1596,48 @@ mod tests {
     }
 
     #[test]
+    fn t_turns_the_city_into_a_star_system_at_the_same_pick() {
+        let dir = std::env::temp_dir().join(format!("neon-flip-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for n in ["a.rs", "b.txt"] { std::fs::write(dir.join(n), "x").unwrap(); }
+        let mut n = Neon::new(&dir, Some("b.txt".into()), View::City);
+        n.finish();
+        let mut input = Input::new();
+        input.inject(Key::Char('t'));
+        n.update(&input, 1.0 / 30.0);
+        assert_eq!(n.view, View::Trek);
+        assert!(n.trek.is_some());
+        assert_eq!(n.here().1, "b.txt");
+        n.finish();
+        n.update(&input, 1.0 / 30.0);
+        assert_eq!((n.view, n.here().1.as_str()), (View::City, "b.txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_still_star_system_sleeps() {
+        let dir = std::env::temp_dir().join(format!("neon-trek-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let mut n = Neon::new(&dir, Some("a.txt".into()), View::Trek);
+        let input = Input::new();
+        let mut flow = Flow::Continue;
+        for _ in 0..900 {
+            flow = n.update(&input, 1.0 / 30.0);
+            if flow == Flow::Wait { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(flow, Flow::Wait, "the ship never came to rest");
+        assert!(n.screen.as_ref().is_some_and(|(i, _)| *i == n.sel), "the text shows on the screen");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_still_city_sleeps() {
         let dir = std::env::temp_dir().join(format!("neon-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), "hello").unwrap();
-        let mut n = Neon::new(&dir, None);
+        let mut n = Neon::new(&dir, None, View::City);
         let input = Input::new();
         let mut flow = Flow::Continue;
         for _ in 0..600 {

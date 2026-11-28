@@ -11,10 +11,22 @@ picture shows itself, a text file its first lines.
 neon is the 3D mode of the file manager [pointer](https://github.com/isene/pointer).
 In pointer, `Ctrl-W` opens the folder you are in; quit neon and pointer is
 where you went, on the item you picked. It also runs on its own:
-`neon [folder or file]`. Then Right opens a file with `xdg-open` (`open` on
+`neon [--trek | --city] [folder or file]`. Then Right opens a file with `xdg-open` (`open` on
 macOS). A program that runs in the terminal, like an editor, gets the
 terminal, and the city comes back when it ends. q prints the picked path as
 neon quits.
+
+## Trek
+
+`t` shows the folder as a star system, framed like a Star Trek screen.
+The folder is the star, each file a planet as big as the file (an
+asteroid when small), and each folder a jump portal. A starship flies to
+what you pick and stops beside it; Right through a portal jumps to warp.
+
+`t` again goes back to the city. neon starts in the view you used last
+(kept in `~/.neon/view`), and `--trek` or `--city` picks one.
+
+![Trek](img/trek.png)
 
 It draws with [funkey](https://github.com/isene/funkey), in real pixels in
 a terminal that shows images (kitty graphics) and in half-block cells
@@ -27,7 +39,8 @@ elsewhere. When the camera has stopped, neon sleeps until the next key.
 | Up, Down | Pick the next or the one before; past either end it goes round |
 | Right, Enter | Fly into a folder, or open a file |
 | Left, Backspace | Fly up to the parent folder |
-| o | Overview of the whole city, and back |
+| o | Overview of the whole city or system, and back |
+| t | Trek: the folder as a star system, and back to the city |
 | a | Show or hide dot files |
 | q, Esc | Quit, with the picked item handed to pointer |
 
