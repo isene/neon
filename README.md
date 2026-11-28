@@ -12,7 +12,9 @@ neon is the 3D mode of the file manager [pointer](https://github.com/isene/point
 In pointer, `Ctrl-W` opens the folder you are in; quit neon and pointer is
 where you went, on the item you picked. It also runs on its own:
 `neon [folder or file]`. Then Right opens a file with `xdg-open` (`open` on
-macOS) and neon stays, and q prints the picked path as it quits.
+macOS). A program that runs in the terminal, like an editor, gets the
+terminal, and the city comes back when it ends. q prints the picked path as
+neon quits.
 
 It draws with [funkey](https://github.com/isene/funkey), in real pixels in
 a terminal that shows images (kitty graphics) and in half-block cells

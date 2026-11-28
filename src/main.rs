@@ -1119,12 +1119,13 @@ impl Game for Neon {
                         self.trans = Some(Trans { way: Way::In, t: 0.0, from: self.cam, next: Some((self.city.dir.join(&it.e.name), None)), gate });
                     } else {
                         let (d, n) = self.here();
-                        if !self.pointer {
-                            launch(&d.join(&n));
-                        } else {
+                        let path = d.join(&n);
+                        // pointer opens the file, or main lends the terminal to its program.
+                        if self.pointer || in_terminal(&path) {
                             self.pick = Some((d, n, true));
                             return Flow::Quit;
                         }
+                        launch(&path);
                     }
                 }
             }
@@ -1253,24 +1254,62 @@ fn ago(t: i64, now: i64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
-/// Opens a file the way the desktop does, for neon without pointer. A
-/// thread waits for the opener, so it leaves no zombie behind.
+/// The program that opens a file the way the desktop does.
+const OPENER: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+
+/// Opens a file in a window of its own, for neon without pointer. The
+/// opener gets a process group of its own, so a Ctrl+C in the terminal
+/// misses it, and a thread waits for it, so it leaves no zombie behind.
 #[cfg(not(test))]
 fn launch(path: &Path) {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let child = Command::new(opener).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let child = Command::new(OPENER).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn();
     if let Ok(mut child) = child {
         std::thread::spawn(move || { let _ = child.wait(); });
     }
 }
 
+/// Whether the desktop opens this file with a program that runs in a
+/// terminal, as scribe opens text and folio opens PDFs. xdg-open runs
+/// such a program in the terminal it was started from.
+#[cfg(not(test))]
+fn in_terminal(path: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    if cfg!(target_os = "macos") { return false; }
+    let ask = |what: &str, of: &std::ffi::OsStr| -> Option<String> {
+        let out = Command::new("xdg-mime").arg("query").arg(what).arg(of).stderr(Stdio::null()).output().ok()?;
+        let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let Some(mime) = ask("filetype", path.as_os_str()) else { return false };
+    let Some(app) = ask("default", mime.as_ref()) else { return false };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mine = std::env::var("XDG_DATA_HOME").ok().filter(|s| !s.is_empty()).unwrap_or(format!("{home}/.local/share"));
+    let rest = std::env::var("XDG_DATA_DIRS").ok().filter(|s| !s.is_empty()).unwrap_or("/usr/local/share:/usr/share".into());
+    std::iter::once(mine.as_str()).chain(rest.split(':'))
+        .find_map(|d| std::fs::read_to_string(Path::new(d).join("applications").join(&app)).ok())
+        .is_some_and(|text| terminal_entry(&text))
+}
+
+/// Whether a desktop file asks for a terminal.
+fn terminal_entry(text: &str) -> bool {
+    text.lines().any(|l| l.trim() == "Terminal=true")
+}
+
 #[cfg(test)]
-thread_local! { static LAUNCHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) }; }
+thread_local! {
+    static LAUNCHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TERMINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// In tests, a file to open is only noted, so no program starts.
 #[cfg(test)]
 fn launch(path: &Path) { LAUNCHED.with(|l| l.borrow_mut().push(path.to_path_buf())); }
+
+/// In tests, the test says whether the opener runs in a terminal.
+#[cfg(test)]
+fn in_terminal(_: &Path) -> bool { TERMINAL.with(|t| t.get()) }
 
 /// What pointer reads back: the folder, the name picked in it, and
 /// `open` when the file should open.
@@ -1307,11 +1346,19 @@ fn main() {
         if let Ok(p) = std::env::var("FUNKEY_SHOT") { let _ = std::fs::write(p, f.to_ppm()); }
         return;
     }
-    run(&mut neon, Config { width: W, height: H, fps: 30 });
-    if let Some((dir, name, open)) = neon.pick {
-        match std::env::var_os("POINTER_PICK") {
-            Some(p) => { let _ = std::fs::write(p, pick_text(&dir, &name, open)); }
-            None => println!("{}", dir.join(name).display()),
+    loop {
+        run(&mut neon, Config { width: W, height: H, fps: 30 });
+        match neon.pick.take() {
+            // A program that runs in the terminal gets it, and the city comes back after.
+            Some((dir, name, true)) if !neon.pointer => { let _ = std::process::Command::new(OPENER).arg(dir.join(name)).status(); }
+            Some((dir, name, open)) => {
+                match std::env::var_os("POINTER_PICK") {
+                    Some(p) => { let _ = std::fs::write(p, pick_text(&dir, &name, open)); }
+                    None => println!("{}", dir.join(name).display()),
+                }
+                break;
+            }
+            None => break,
         }
     }
 }
@@ -1390,10 +1437,23 @@ mod tests {
         assert!(!matches!(n.update(&input, 1.0 / 30.0), Flow::Quit));
         assert!(n.pick.is_none());
         assert_eq!(LAUNCHED.with(|l| l.borrow().clone()), vec![dir.join("a.txt")]);
+        // An opener that runs in a terminal: neon steps aside, and main lends it the terminal.
+        TERMINAL.with(|t| t.set(true));
+        assert!(matches!(n.update(&input, 1.0 / 30.0), Flow::Quit));
+        assert_eq!(n.pick.take(), Some((dir.clone(), "a.txt".into(), true)));
+        assert_eq!(LAUNCHED.with(|l| l.borrow().len()), 1);
+        TERMINAL.with(|t| t.set(false));
         n.pointer = true;
         assert!(matches!(n.update(&input, 1.0 / 30.0), Flow::Quit));
         assert_eq!(n.pick, Some((dir.clone(), "a.txt".into(), true)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_desktop_file_says_whether_it_wants_a_terminal() {
+        assert!(terminal_entry("[Desktop Entry]\nName=scribe\nExec=scribe %f\nTerminal=true\n"));
+        assert!(!terminal_entry("[Desktop Entry]\nName=feh\nExec=feh %f\nTerminal=false\n"));
+        assert!(!terminal_entry("[Desktop Entry]\nName=mpv\n"));
     }
 
     #[test]

@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "neon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fe2o3-funkey",
  "image",
